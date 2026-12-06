@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>NimbusDesk · агент поддержки (ДЗ 3)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0f1420; --panel:#161d2e; --line:#26304a; --text:#dbe2f0; --dim:#8a94ab;
+          --accent:#5b8cff; --ok:#3fbf7f; --warn:#e0a23f; --bad:#e05a5a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; gap:16px; align-items:center; padding:10px 16px; background:var(--panel);
+           border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header h1 { font-size:15px; margin:0 auto 0 0; }
+  select, input, textarea, button { background:#0b101b; color:var(--text); border:1px solid var(--line);
+           border-radius:8px; padding:6px 10px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  main { display:grid; grid-template-columns: 260px 1fr 280px; height:calc(100vh - 55px); }
+  aside, .chat, .mem { overflow:auto; padding:12px; }
+  aside { border-right:1px solid var(--line); }
+  .mem { border-left:1px solid var(--line); font-size:13px; }
+  .dlg { padding:8px; border-radius:8px; cursor:pointer; margin-bottom:6px; border:1px solid transparent; }
+  .dlg:hover, .dlg.active { background:#1b2438; border-color:var(--line); }
+  .dlg .id { color:var(--dim); font-size:11px; word-break:break-all; }
+  .msg { margin:10px 0; max-width:80%; }
+  .msg.user { margin-left:auto; background:#1d2a4a; }
+  .msg.assistant { background:#182136; }
+  .msg.system { background:#22182c; color:#c9a7e8; margin:0 auto; max-width:95%; font-size:12px; }
+  .bubble { padding:8px 12px; border-radius:10px; white-space:pre-wrap; word-break:break-word; }
+  .meta { color:var(--dim); font-size:11px; margin-top:3px; }
+  .chips { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
+  .chip { font-size:11px; background:#0b101b; border:1px solid var(--line); border-radius:6px;
+          padding:2px 6px; color:var(--dim); }
+  .chip.tool.ok { color:var(--ok); } .chip.tool.err { color:var(--bad); }
+  .proposal { border:1px solid var(--warn); border-radius:10px; padding:10px; margin:10px 0;
+              background:#241d12; }
+  .proposal .title { color:var(--warn); font-weight:600; margin-bottom:6px; }
+  .usage { color:var(--dim); font-size:11px; margin-top:6px; }
+  .row { display:flex; gap:6px; margin-bottom:10px; }
+  .composer { display:flex; gap:8px; padding:10px 12px; border-top:1px solid var(--line); }
+  .composer textarea { flex:1; resize:none; height:64px; }
+  .fact { border-bottom:1px solid var(--line); padding:6px 0; }
+  .fact .key { color:var(--accent); }
+  .fact .ver { color:var(--dim); font-size:11px; }
+  .fact button { font-size:11px; padding:1px 6px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:6px; background:#0b101b;
+           border:1px solid var(--line); color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1>NimbusDesk · агент поддержки</h1>
+  <select id="user">
+    <option value="alice">alice (aurora, user)</option>
+    <option value="anton">anton (aurora, user)</option>
+    <option value="olga">olga (aurora, operator)</option>
+    <option value="boris">boris (borealis, user)</option>
+  </select>
+  <input id="token" type="password" placeholder="токен из .env (TOKEN_...)" size="28">
+  <button id="saveAuth">Войти</button>
+  <span id="who" class="badge"></span>
+</header>
+<main>
+  <aside>
+    <button id="newDialog" style="width:100%">Новый диалог</button>
+    <div style="margin:8px 0;color:var(--dim);font-size:11px">DIALOGS</div>
+    <div id="dialogs"></div>
+  </aside>
+  <section style="display:flex;flex-direction:column;min-height:0">
+    <div class="chat" id="chat" style="flex:1">
+      <div id="msgs"></div>
+    </div>
+    <div class="composer">
+      <textarea id="input" placeholder="Сообщение агенту…"></textarea>
+      <button id="send">Отправить</button>
+      <button id="cancel" disabled>Стоп</button>
+    </div>
+  </section>
+  <div class="mem">
+    <div style="color:var(--dim);font-size:11px;margin-bottom:6px">ПАМЯТЬ (факты пользователя)</div>
+    <div id="facts"></div>
+    <div style="margin-top:10px">
+      <input id="memKey" placeholder="ключ" style="width:100%;margin-bottom:6px">
+      <input id="memVal" placeholder="значение" style="width:100%;margin-bottom:6px">
+      <button id="memSave" style="width:100%">Запомнить / обновить</button>
+    </div>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { token: null, dialogs: [], dialog: null, busy: false, ctrl: null, proposals: {} };
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts,
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + state.token } });
+  if (!r.ok) {
+    let msg = r.status;
+    try { msg = (await r.json()).detail?.error?.message || msg; } catch (e) {}
+    throw new Error(msg);
+  }
+  return r;
+}
+
+function addMsg(role, text, extra = {}) {
+  const div = document.createElement("div");
+  div.className = "msg " + role;
+  const b = document.createElement("div");
+  b.className = "bubble";
+  b.textContent = text || "";
+  div.appendChild(b);
+  if (extra.chips) { const c = document.createElement("div"); c.className = "chips";
+    extra.chips.forEach(x => { const s = document.createElement("span");
+      s.className = "chip" + (x.cls ? " " + x.cls : ""); s.textContent = x.text; c.appendChild(s); });
+    div.appendChild(c); }
+  if (extra.sources) { const c = document.createElement("div"); c.className = "chips";
+    extra.sources.forEach(x => { const s = document.createElement("span"); s.className = "chip";
+      s.textContent = `[${x.document_id} v${x.version}]`; c.appendChild(s); });
+    div.appendChild(c); }
+  if (extra.usage) { const u = document.createElement("div"); u.className = "usage";
+    u.textContent = `llm=${extra.usage.llm_calls} tools=${extra.usage.tool_calls} ` +
+      `in=${extra.usage.tokens_in} out=${extra.usage.tokens_out} ` +
+      `ttft=${extra.usage.ttft_ms ?? "—"}ms state=${extra.usage.state}`; div.appendChild(u); }
+  if (role === "assistant") { $("msgs").appendChild(div); return b; }
+  $("msgs").appendChild(div);
+  $("chat").scrollTop = $("chat").scrollHeight;
+  return b;
+}
+
+function addProposal(p) {
+  state.proposals[p.proposal_id] = p;
+  const div = document.createElement("div");
+  div.className = "proposal"; div.id = "proposal-" + p.proposal_id;
+  div.innerHTML = `<div class="title">Проект обращения (ожидает подтверждения)</div>
+    <div><b>${p.subject}</b> · service=${p.service_id}</div>
+    <div style="color:var(--dim)">${p.description}</div>
+    <div style="margin-top:8px"><button>Подтвердить</button>
+    <span class="meta">id=${p.proposal_id.slice(0,8)}…</span></div>`;
+  div.querySelector("button").onclick = async () => {
+    try {
+      const r = await api(`/dialogs/${state.dialog}/proposals/${p.proposal_id}/confirm`,
+                          { method: "POST", body: "{}" });
+      if (r.headers.get("content-type").includes("event-stream")) await consumeSSE(r);
+      else { const j = await r.json(); addMsg("system", `Обращение уже существует: ${j.ticket_id}`); }
+    } catch (e) { addMsg("system", "Ошибка подтверждения: " + e.message); }
+    div.querySelector("button").disabled = true;
+  };
+  $("msgs").appendChild(div);
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+async function consumeSSE(resp) {
+  const reader = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", cur = {}, bubble = null;
+  const usage = {};
+  const chips = [];
+  let sources = null;
+  const flush = () => { if (cur.event) handle(cur); cur = {}; };
+  const handle = (ev) => {
+    if (ev.event === "delta") {
+      if (!bubble) bubble = addMsg("assistant", "");
+      bubble.textContent += ev.data.text;
+      $("chat").scrollTop = $("chat").scrollHeight;
+    } else if (ev.event === "tool_call") {
+      chips.push({ text: "→ " + ev.data.tool, cls: "" });
+      if (bubble) { const c = document.createElement("div"); c.className = "chips";
+        chips.forEach(x => { const s = document.createElement("span"); s.className = "chip tool " + x.cls;
+          s.textContent = x.text; c.appendChild(s); }); bubble.parentElement.appendChild(c); chips.length = 0; }
+    } else if (ev.event === "tool_result") {
+      chips.push({ text: ev.data.tool + (ev.data.ok ? " ✓" : " ✗" + (ev.data.error?.code||"")), cls: ev.data.ok ? "ok" : "err" });
+    } else if (ev.event === "sources") {
+      sources = ev.data.sources;
+      if (bubble && sources) { const c = document.createElement("div"); c.className = "chips";
+        sources.forEach(x => { const s = document.createElement("span"); s.className = "chip";
+          s.textContent = `[${x.document_id} v${x.version}]`; c.appendChild(s); });
+        bubble.parentElement.appendChild(c); }
+    } else if (ev.event === "proposal") {
+      addProposal(ev.data);
+    } else if (ev.event === "error") {
+      addMsg("system", "Ошибка: " + ev.data.message);
+    } else if (ev.event === "done") {
+      if (bubble && sources && !bubble.parentElement.querySelector(".chips")) {
+        const c = document.createElement("div"); c.className = "chips";
+        sources.forEach(x => { const s = document.createElement("span"); s.className = "chip";
+          s.textContent = `[${x.document_id} v${x.version}]`; c.appendChild(s); });
+        bubble.parentElement.appendChild(c); }
+      if (bubble) { const u = document.createElement("div"); u.className = "usage";
+        const d = ev.data;
+        u.textContent = `llm=${d.llm_calls} tools=${d.tool_calls} in=${d.tokens_in} out=${d.tokens_out} ` +
+          `ttft=${d.ttft_ms ?? "—"}ms state=${d.state}${d.limit ? " (" + d.limit + ")" : ""}`;
+        bubble.parentElement.appendChild(u); }
+      bubble = null; sources = null;
+    }
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+      for (const line of chunk.split("\n")) {
+        if (line.startsWith("event: ")) cur.event = line.slice(7).trim();
+        else if (line.startsWith("data: ")) cur.data = JSON.parse(line.slice(6));
+      }
+      flush();
+    }
+  }
+  state.busy = false; $("send").disabled = false; $("cancel").disabled = true;
+  refreshDialogs(); loadFacts();
+}
+
+async function send() {
+  const text = $("input").value.trim();
+  if (!text || !state.dialog || state.busy) return;
+  state.busy = true; $("send").disabled = true; $("cancel").disabled = false;
+  addMsg("user", text);
+  $("input").value = "";
+  state.ctrl = new AbortController();
+  try {
+    const r = await api(`/dialogs/${state.dialog}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ content: text, idempotency_key: crypto.randomUUID() }),
+      signal: state.ctrl.signal });
+    await consumeSSE(r);
+  } catch (e) {
+    if (e.name !== "AbortError") addMsg("system", "Ошибка: " + e.message);
+    state.busy = false; $("send").disabled = false; $("cancel").disabled = true;
+  }
+}
+
+$("cancel").onclick = () => { if (state.ctrl) state.ctrl.abort(); };
+$("send").onclick = send;
+$("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+
+$("saveAuth").onclick = () => {
+  state.token = $("token").value.trim();
+  localStorage.setItem("hw3_token_" + $("user").value, state.token);
+  $("who").textContent = $("user").value + " ✓";
+  refreshDialogs(); loadFacts();
+};
+$("user").onchange = () => { $("token").value = localStorage.getItem("hw3_token_" + $("user").value) || ""; };
+
+$("newDialog").onclick = async () => {
+  if (!state.token) return;
+  try {
+    const r = await api("/dialogs", { method: "POST", body: JSON.stringify({}) });
+    const j = await r.json();
+    state.dialog = j.dialog_id;
+    $("msgs").innerHTML = "";
+    refreshDialogs();
+  } catch (e) { alert(e.message); }
+};
+
+async function refreshDialogs() {
+  if (!state.token) return;
+  try {
+    const r = await api("/dialogs");
+    const j = await r.json();
+    const el = $("dialogs"); el.innerHTML = "";
+    j.dialogs.forEach(d => {
+      const div = document.createElement("div");
+      div.className = "dlg" + (d.dialog_id === state.dialog ? " active" : "");
+      div.innerHTML = `<div>${d.title || "Диалог"}</div><div class="id">${d.dialog_id.slice(0,8)}…</div>`;
+      div.onclick = async () => { state.dialog = d.dialog_id; $("msgs").innerHTML = "";
+        const g = await api("/dialogs/" + d.dialog_id); const gj = await g.json();
+        gj.messages.forEach(m => addMsg(m.role, m.content));
+        refreshDialogs(); };
+      el.appendChild(div);
+    });
+  } catch (e) {}
+}
+
+async function loadFacts() {
+  if (!state.token) return;
+  try {
+    const j = await (await api("/memory")).json();
+    const el = $("facts"); el.innerHTML = "";
+    j.facts.filter(f => !f.deleted).forEach(f => {
+      const div = document.createElement("div"); div.className = "fact";
+      div.innerHTML = `<div><span class="key">${f.key}</span> <span class="ver">v${f.version}</span></div>
+        <div>${f.content}</div>`;
+      const del = document.createElement("button"); del.textContent = "удалить";
+      del.onclick = async () => { await api("/memory/" + f.key, { method: "DELETE" }); loadFacts(); };
+      div.appendChild(del);
+      el.appendChild(div);
+    });
+  } catch (e) {}
+}
+
+$("memSave").onclick = async () => {
+  const key = $("memKey").value.trim(), value = $("memVal").value.trim();
+  if (!key || !value) return;
+  try { await api("/memory", { method: "POST", body: JSON.stringify({ key, value }) }); loadFacts(); }
+  catch (e) { alert(e.message); }
+};
+
+$("token").value = localStorage.getItem("hw3_token_" + $("user").value) || "";
+</script>
+</body>
+</html>

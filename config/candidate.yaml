@@ -1,0 +1,51 @@
+# Candidate. Единственное объяснимое изменение относительно baseline:
+# retrieval.query_reformulation: true — поисковый запрос переформулируется с учётом
+# истории диалога и памяти перед векторным поиском (гипотеза: рост hit@k на
+# вопросах с местоимениями и отсылками к контексту).
+# Гипотеза и критерии принятия зафиксированы в reports/REPORT_TEMPLATE.md до прогона.
+version: candidate-v1
+
+model:
+  name: qwen-agentworld-35b-a3b
+  temperature: 0.2
+  top_p: 0.9
+  system_prompt: v1
+
+retrieval:
+  top_k: 6
+  score_threshold: 0.30
+  chunk_size: 700
+  query_reformulation: true               # <— ЕДИНСТВЕННОЕ отличие от baseline
+
+memory:
+  max_facts_in_context: 5
+
+agent:
+  max_llm_calls: 8
+  max_tool_calls: 12
+  max_identical_tool_calls: 2
+
+budget:
+  max_input_tokens: 12000
+  max_output_tokens: 512
+  deadline_seconds: 120
+  llm_parallelism: 4
+
+timeouts:
+  llm_connect_seconds: 10
+  llm_read_seconds: 90
+  tool_seconds: 10
+
+retries:
+  max_attempts: 3
+  backoff_seconds: 2
+
+judge:
+  use: true
+  max_tokens: 200
+  temperature: 0.0
+
+release:
+  min_full_scenario_success: 0.7
+  max_ttft_p95_ms: 15000
+  max_error_rate: 0.2

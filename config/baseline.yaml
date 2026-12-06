@@ -1,0 +1,48 @@
+# Baseline: отправная точка для сравнения (см. ASSIGNMENT.md, раздел 7).
+# Одно объяснимое изменение в candidate: retrieval.query_reformulation.
+version: baseline-v1
+
+model:
+  name: qwen-agentworld-35b-a3b          # alias llama-server; адрес берётся из LLM_BASE_URL
+  temperature: 0.2
+  top_p: 0.9
+  system_prompt: v1                       # версия подсказки (см. app/prompts.py)
+
+retrieval:
+  top_k: 6
+  score_threshold: 0.30
+  chunk_size: 700
+  query_reformulation: false              # <— ЕДИНСТВЕННОЕ изменение в candidate: true
+
+memory:
+  max_facts_in_context: 5
+
+agent:
+  max_llm_calls: 8                        # число обращений к LLM на запрос
+  max_tool_calls: 12                      # число вызовов инструментов на запрос
+  max_identical_tool_calls: 2             # повтор идентичного вызова (tool+args)
+
+budget:
+  max_input_tokens: 12000                 # проверяется ДО запроса (оценка ~4 символа/токен)
+  max_output_tokens: 512                  # ограничение вывода (передаётся провайдеру)
+  deadline_seconds: 120                   # общий срок выполнения запроса
+  llm_parallelism: 4                      # глобальный семафор одновременных вызовов LLM
+
+timeouts:
+  llm_connect_seconds: 10
+  llm_read_seconds: 90
+  tool_seconds: 10
+
+retries:
+  max_attempts: 3                         # LLM: 429/5xx/таймаут
+  backoff_seconds: 2
+
+judge:
+  use: true                               # LLM-судья для смысловых фактов (затраты учитываются отдельно)
+  max_tokens: 200
+  temperature: 0.0
+
+release:
+  min_full_scenario_success: 0.7
+  max_ttft_p95_ms: 15000
+  max_error_rate: 0.2

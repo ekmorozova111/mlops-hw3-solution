@@ -158,7 +158,9 @@ services:
       retries: 20
 
   minio:
-    image: minio/minio:latest
+    # MinIO удалил свои образы из Docker Hub (сент. 2026), quay.io закрыт авторизацией.
+    # Silo — поддерживаемый форк MinIO: тот же S3 API, MINIO_* env, порты и флаги.
+    image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:

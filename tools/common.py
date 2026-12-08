@@ -26,7 +26,10 @@ load_env()
 
 APP_URL = os.environ.get("APP_URL", "http://127.0.0.1:8000")
 DOMAIN_URL = os.environ.get("DOMAIN_URL", "http://127.0.0.1:8010")
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://127.0.0.1:8080/v1")
+# host-инструменты запускаются вне docker, где алиас host.docker.internal не резолвится:
+# для host-проверок заменяем его на 127.0.0.1 (внутри контейнеров URL остаётся прежним)
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://127.0.0.1:8080/v1").replace(
+    "host.docker.internal", "127.0.0.1")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 LLM_MODEL = os.environ.get("LLM_MODEL", "qwen-agentworld-35b-a3b")
 

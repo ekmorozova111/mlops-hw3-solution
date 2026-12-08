@@ -79,10 +79,17 @@ async def lifespan(app: FastAPI):
             log.info("Эмбеддер готов")
         except Exception as exc:
             log.warning("Эмбеддер не прогрелся: %s", exc)
-    asyncio.create_task(_prewarm())
-    yield
-    await qdrant.close()
-    await pool.close()
+
+    prewarm_task = asyncio.create_task(_prewarm())
+    try:
+        yield
+    finally:
+        # отменяем прогрев до закрытия ресурсов (иначе «Task was destroyed but it is pending»)
+        prewarm_task.cancel()
+        prewarm_task.add_done_callback(
+            lambda t: None if t.cancelled() else t.exception())
+        await qdrant.close()
+        await pool.close()
 
 
 app = FastAPI(title="NimbusDesk support agent (ДЗ 3)", lifespan=lifespan)

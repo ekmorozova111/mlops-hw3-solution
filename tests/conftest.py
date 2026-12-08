@@ -40,11 +40,27 @@ def client():
 
 
 @pytest.fixture()
-async def aclient():
-    async with appmod.app.router.lifespan_context(appmod.app):
+async def aclient(client):
+    """Async-клиент поверх глобального app.
+
+    asyncpg-пул привязан к event loop: lifespan запускается заново в текущем
+    асинхронном цикле теста, а по выходе глобальные объекты (пул/qdrant из
+    session-клиента) восстанавливаются — иначе следующие sync-тесты получают
+    закрытый пул из чужого цикла.
+    """
+    saved_pool, saved_qdrant = appmod.pool, appmod.qdrant
+    ctx = appmod.app.router.lifespan_context(appmod.app)
+    await ctx.__aenter__()
+    try:
         async with AsyncClient(transport=ASGITransport(app=appmod.app),
                                base_url="http://test") as c:
             yield c
+    finally:
+        try:
+            await ctx.__aexit__(None, None, None)
+        except Exception:
+            pass
+        appmod.pool, appmod.qdrant = saved_pool, saved_qdrant
 
 
 def auth(user: str) -> dict:

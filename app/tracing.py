@@ -141,6 +141,14 @@ class _Span:
             pass
         return False
 
+    # агент использует async with — поддерживаем оба протокола
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.__exit__(exc_type, exc, tb)
+        return False
+
     def child(self, name: str, metadata: dict | None = None, input: Any = None) -> "_Span":
         if self._raw is None:
             return _Span(None)

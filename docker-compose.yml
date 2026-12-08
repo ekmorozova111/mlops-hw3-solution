@@ -114,6 +114,7 @@ services:
       - ./app:/srv/app:ro
       - ./tools:/srv/tools:ro
       - ./tests:/srv/tests:ro
+      - ./pytest.ini:/srv/pytest.ini:ro
       - ./data:/srv/data:ro
       - ./config:/srv/config:ro
       - ./migrations:/srv/migrations:ro

@@ -12,6 +12,7 @@ import pytest
 
 from app import main as appmod
 from app.config_loader import get_config
+from conftest import fresh_ns
 
 
 def sse_events(resp_text: str) -> list[dict]:

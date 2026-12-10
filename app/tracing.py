@@ -1,11 +1,14 @@
 """Трассировка: Langfuse v3 (OTel) либо безопасный no-op, если ключи не заданы.
 
 Все вызовы обёрнуты в try/except: сбой трассировки не должен ломать запрос.
+API SDK langfuse 3.x (пин 3.15.0): корневой трейс — lf.start_span(trace_context=...),
+атрибуты трейса — span.update_trace(...), вложенные наблюдения —
+start_span()/start_generation(), завершение — update(...)+end() (у end() в v3
+только end_time, всё остальное задаётся через update()).
 Секреты и токены в трассы не попадают: сериализация контекста маскирует значения
 токенов и обрезает длинные тексты до снапшота (требование ASSIGNMENT.md, раздел 6).
 """
 import logging
-import os
 import time
 from typing import Any
 
@@ -29,21 +32,13 @@ def snapshot(value: Any, limit: int = 400) -> Any:
     return value
 
 
-class _NullSpan:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def child(self, *a, **k):
-        return _NullSpan()
-
-    def end(self, *a, **k):
-        pass
-
-    def update(self, *a, **k):
-        pass
+# ключи, которые SDK v3 принимает в update() наблюдения; остальное уходит в metadata
+_KNOWN_UPDATE = frozenset({"name", "input", "output", "metadata", "level", "status_message",
+                           "version", "model", "model_parameters", "usage_details",
+                           "cost_details", "completion_start_time"})
+# ключи атрибутов трейса (update_trace)
+_KNOWN_TRACE = frozenset({"name", "user_id", "session_id", "input", "output",
+                          "metadata", "tags", "version", "public"})
 
 
 class Tracer:
@@ -72,13 +67,27 @@ class Tracer:
         if self.lf is None:
             return _Trace(None, request_id)
         try:
-            trace = self.lf.trace(
-                id=request_id, name=name, user_id=user_id, session_id=session_id,
-                metadata=snapshot(metadata))
+            from langfuse.types import TraceContext
+
+            # Langfuse v3 требует trace_id из 32 строчных hex-символов:
+            # request_id (UUID4) отдаём без дефисов, иначе SDK молча заменит его случайным
+            trace = self.lf.start_span(
+                trace_context=TraceContext(trace_id=request_id.replace("-", "")),
+                name=name)
+            # user_id/session_id/metadata — атрибуты ТРЕЙСА (update_trace в v3 API)
+            trace.update_trace(user_id=user_id, session_id=session_id,
+                               metadata=snapshot(metadata))
             return _Trace(trace, request_id)
         except Exception as exc:
             log.warning("trace start failed: %s", exc)
             return _Trace(None, request_id)
+
+    def flush(self) -> None:
+        try:
+            if self.lf is not None:
+                self.lf.flush()
+        except Exception:
+            pass
 
 
 class _Trace:
@@ -89,7 +98,13 @@ class _Trace:
     def update(self, **kw) -> None:
         try:
             if self._trace is not None:
-                self._trace.update(**{k: snapshot(v) for k, v in kw.items()})
+                known = {k: snapshot(v) for k, v in kw.items() if k in _KNOWN_TRACE}
+                extra = {k: v for k, v in kw.items() if k not in _KNOWN_TRACE}
+                if extra:  # неизвестные SDK поля не теряем — складываем в metadata
+                    md = dict(known.get("metadata") or {})
+                    md.update({k: snapshot(v) for k, v in extra.items()})
+                    known["metadata"] = md
+                self._trace.update_trace(**known)
         except Exception:
             pass
 
@@ -97,8 +112,8 @@ class _Trace:
         if self._trace is None:
             return _Span(None)
         try:
-            return _Span(self._trace.span(name=name, metadata=snapshot(metadata or {}),
-                                          input=snapshot(input)))
+            return _Span(self._trace.start_span(name=name, metadata=snapshot(metadata or {}),
+                                                input=snapshot(input)))
         except Exception as exc:
             log.warning("span failed: %s", exc)
             return _Span(None)
@@ -107,20 +122,12 @@ class _Trace:
         if self._trace is None:
             return _Span(None)
         try:
-            gen = self._trace.generation(name=name, model=model, input=snapshot(input, 800),
-                                         metadata=snapshot(metadata or {}))
+            gen = self._trace.start_generation(name=name, model=model, input=snapshot(input, 800),
+                                               metadata=snapshot(metadata or {}))
             return _Span(gen)
         except Exception as exc:
             log.warning("generation failed: %s", exc)
             return _Span(None)
-
-    def flush(self) -> None:
-        if self._trace is None:
-            return
-        try:
-            self._trace.flush() if hasattr(self._trace, "flush") else self._trace.update()
-        except Exception:
-            pass
 
 
 class _Span:
@@ -134,9 +141,10 @@ class _Span:
     def __exit__(self, exc_type, exc, tb):
         try:
             if self._raw is not None:
-                status = "error" if exc_type else "ok"
-                self._raw.end(status_message=status if exc_type else None,
-                              level="ERROR" if exc_type else "DEFAULT")
+                if exc_type is not None:
+                    self._raw.update(level="ERROR",
+                                     status_message=f"{exc_type.__name__}: {exc}")
+                self._raw.end()
         except Exception:
             pass
         return False
@@ -153,8 +161,8 @@ class _Span:
         if self._raw is None:
             return _Span(None)
         try:
-            return _Span(self._raw.span(name=name, metadata=snapshot(metadata or {}),
-                                        input=snapshot(input)))
+            return _Span(self._raw.start_span(name=name, metadata=snapshot(metadata or {}),
+                                              input=snapshot(input)))
         except Exception as exc:
             log.warning("child span failed: %s", exc)
             return _Span(None)
@@ -163,28 +171,42 @@ class _Span:
         if self._raw is None:
             return _Span(None)
         try:
-            return _Span(self._raw.generation(name=name, model=model, input=snapshot(input, 800),
-                                              metadata=snapshot(metadata or {})))
+            return _Span(self._raw.start_generation(name=name, model=model,
+                                                    input=snapshot(input, 800),
+                                                    metadata=snapshot(metadata or {})))
         except Exception as exc:
             log.warning("generation failed: %s", exc)
             return _Span(None)
 
     def update(self, **kw) -> None:
         try:
-            if self._raw is not None:
-                self._raw.update(**{k: snapshot(v) for k, v in kw.items()})
-        except Exception:
-            pass
+            if self._raw is None:
+                return
+            known = {k: snapshot(v) for k, v in kw.items() if k in _KNOWN_UPDATE}
+            extra = {k: v for k, v in kw.items() if k not in _KNOWN_UPDATE}
+            if extra:  # факты/счётчики и пр. — в metadata, чтобы не потерять в UI
+                md = dict(known.get("metadata") or {})
+                md.update({k: snapshot(v) for k, v in extra.items()})
+                known["metadata"] = md
+            self._raw.update(**known)
+        except Exception as exc:
+            log.warning("span update failed: %s", exc)
 
     def end(self, output: Any = None, usage: dict | None = None, metadata: dict | None = None,
             level: str = "DEFAULT") -> None:
         try:
             if self._raw is not None:
-                self._raw.end(output=snapshot(output, 800),
-                              usage={"input": (usage or {}).get("input", 0),
-                                     "output": (usage or {}).get("output", 0),
-                                     "total": (usage or {}).get("total", 0)} if usage else None,
-                              metadata=snapshot(metadata or {}), level=level)
+                upd: dict[str, Any] = {"level": level}
+                if output is not None:
+                    upd["output"] = snapshot(output, 800)
+                if metadata:
+                    upd["metadata"] = snapshot(metadata)
+                if usage:  # в v3 usage задаётся как usage_details при update()
+                    upd["usage_details"] = {"input": (usage or {}).get("input", 0),
+                                            "output": (usage or {}).get("output", 0),
+                                            "total": (usage or {}).get("total", 0)}
+                self._raw.update(**upd)
+                self._raw.end()
         except Exception as exc:
             log.warning("span end failed: %s", exc)
 

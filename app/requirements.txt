@@ -7,6 +7,12 @@ pydantic==2.10.4
 PyYAML==6.0.2
 qdrant-client==1.13.3
 sentence-transformers==3.3.1
-langfuse==3.0.13
+# 4.48.3: pip без пина тянет последний 4.x (4.57+), где веса по умолчанию грузятся через
+# meta-device — на CPU это кончается "Cannot copy out of meta tensor". 4.48.3 — стабильная
+# детерминированная загрузка (совместима с sentence-transformers 3.3.1: >=4.41,<5.0)
+transformers==4.48.3
+# ВАЖНО: 3.0.13 на PyPI не существует (линия 3.0.x кончается на 3.0.9, дальше 3.1.0).
+# 3.15.0 — последний релиз SDK ветки 3.x, совместим с сервером langfuse v3 из docker-compose
+langfuse==3.15.0
 pytest==8.3.4
 pytest-asyncio==0.25.0

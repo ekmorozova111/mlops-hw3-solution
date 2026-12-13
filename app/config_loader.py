@@ -62,6 +62,7 @@ async def get_config(pool: asyncpg.Pool) -> dict:
 def config_info(cfg: dict) -> dict:
     return {"version": cfg["version"], "name": cfg["_name"],
             "model": cfg["model"]["name"], "system_prompt": cfg["model"]["system_prompt"],
+            "disable_thinking": bool(cfg["model"].get("disable_thinking", False)),
             "top_k": cfg["retrieval"]["top_k"],
             "query_reformulation": cfg["retrieval"]["query_reformulation"],
             "max_llm_calls": cfg["agent"]["max_llm_calls"],

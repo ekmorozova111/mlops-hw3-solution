@@ -96,7 +96,9 @@ app = FastAPI(title="NimbusDesk support agent (ДЗ 3)", lifespan=lifespan)
 
 
 def sse(event: str, data: dict) -> str:
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+    # default=str: asyncpg возвращает uuid.UUID/datetime — стрим не должен падать
+    # на сериализации служебного события
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
 
 
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
@@ -192,7 +194,7 @@ async def _register_request(pool, ns: str, user, dialog_id: str,
                 raise HTTPException(status_code=409, detail={"error": {
                     "code": "in_progress", "message": "Такой запрос уже выполняется"}})
             if existing["state"] == "done":
-                return existing["request_id"], dict(existing)
+                return str(existing["request_id"]), dict(existing)
             await conn.execute("DELETE FROM requests WHERE request_id=$1",
                                existing["request_id"])
         request_id = str(uuid4())
@@ -205,9 +207,11 @@ async def _register_request(pool, ns: str, user, dialog_id: str,
 
 
 def _replay_stream(existing: dict) -> StreamingResponse:
+    # ВАЖНО: request_id из asyncpg приходит как uuid.UUID — json.dumps не умеет UUID;
+    # llm_calls/tool_calls = 0 — в самом повторе новых вызовов не было (cost_note)
     payload = {
-        "request_id": existing["request_id"], "state": "replayed",
-        "llm_calls": existing["llm_calls"], "tool_calls": existing["tool_calls"],
+        "request_id": str(existing["request_id"]), "state": "replayed",
+        "llm_calls": 0, "tool_calls": 0,
         "tokens_in": existing["tokens_in"], "tokens_out": existing["tokens_out"],
         "ttft_ms": existing["ttft_ms"], "total_ms": existing["total_ms"],
         "config_version": existing["config_version"],
@@ -275,7 +279,8 @@ async def post_message(dialog_id: str, body: MessageBody, request: Request,
     sem = get_semaphore(cfg["budget"]["llm_parallelism"])
     faults = app_faults.get(ns, set())
     ctx = AgentContext(ns, user, dialog_id, request_id, pool, qdrant, embedder,
-                       cfg, tracer, faults, cancel_event, sem)
+                       cfg, tracer, faults, cancel_event, sem,
+                       mock_scenario=request.headers.get("x-mock-scenario"))
     return StreamingResponse(
         _agent_stream(request, ctx, body.content, cancel_event),
         media_type="text/event-stream", headers=SSE_HEADERS)
@@ -296,7 +301,9 @@ async def confirm_proposal(dialog_id: str, proposal_id: str, request: Request,
     if res["status"] == "fulfilled":
         # повтор подтверждения (repeat_confirmation): прежний результат, без создания
         return JSONResponse(res)
-    # первое подтверждение: системная заметка в диалог + агент вызывает create_ticket
+    # первое подтверждение: системная заметка в диалог + агент вызывает create_ticket.
+    # Идентификатор передаётся агенту доверенным кодом (не разбирается из текста):
+    # создание обращения по подтверждению обязательно и страхуется guard-rail'ом.
     subject = ""
     async with pool.acquire() as conn:
         row = await conn.fetchrow("SELECT subject, body FROM proposals WHERE proposal_id=$1",
@@ -305,7 +312,7 @@ async def confirm_proposal(dialog_id: str, proposal_id: str, request: Request,
     note = (f"Пользователь подтвердил предложение {proposal_id} (обращение «{subject}») "
             f"кнопкой интерфейса. Создай обращение: вызови create_ticket "
             f'с proposal_id="{proposal_id}".')
-    await dialogs.append_message(pool, ns, dialog_id, "system", note)
+    await dialogs.append_message(pool, ns, dialog_id, "user", note)
     request_id, _ = await _register_request(
         pool, ns, user, dialog_id, body.idempotency_key or f"confirm-{proposal_id}",
         _hash_content(note))
@@ -314,7 +321,9 @@ async def confirm_proposal(dialog_id: str, proposal_id: str, request: Request,
     sem = get_semaphore(cfg["budget"]["llm_parallelism"])
     faults = app_faults.get(ns, set())
     ctx = AgentContext(ns, user, dialog_id, request_id, pool, qdrant, embedder,
-                       cfg, tracer, faults, cancel_event, sem)
+                       cfg, tracer, faults, cancel_event, sem,
+                       mock_scenario=request.headers.get("x-mock-scenario"),
+                       confirm_proposal_id=proposal_id)
     return StreamingResponse(_agent_stream(request, ctx, None, cancel_event),
                              media_type="text/event-stream", headers=SSE_HEADERS)
 

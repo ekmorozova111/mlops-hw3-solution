@@ -128,6 +128,17 @@ def scope_conditions(user) -> list:
     return conds
 
 
+def has_access(user, scope: str | None, tenant_id: str | None) -> bool:
+    """Та же политика доступа на стороне приложения (повторная проверка фрагмента
+    перед передачей модели): public — всем; tenant — своя организация;
+    operator — оператор своей организации."""
+    if scope == "public":
+        return True
+    if not tenant_id or tenant_id != user.tenant_id:
+        return False
+    return scope == "tenant" or (scope == "operator" and user.role == "operator")
+
+
 def build_filter(ns: str, user) -> qm.Filter:
     return qm.Filter(must=[
         qm.FieldCondition(key="ns", match=qm.MatchValue(value=ns)),
@@ -178,23 +189,47 @@ async def index_knowledge(ns: str, client: AsyncQdrantClient, embedder, pool,
 
 async def search_knowledge(ns: str, user, client: AsyncQdrantClient, embedder,
                            query: str, top_k: int, score_threshold: float) -> dict:
+    """Гибридный поиск: векторная близость + лексический буст.
+
+    - Запрос с кодовой ссылкой (NOTE-997, INC-23, T200) закрепляет документ, в
+      тексте/заголовке которого код встречается: векторная модель слабо отличает
+      буквенно-цифровые коды, а пользователь ищет именно документ по коду;
+      такой документ попадает в выдачу даже ниже порога по вектору.
+    - Совпадения значимых слов запроса с заголовком/текстом дают небольшой буст
+      (+0.1 за слово, не более 0.2) — переупорядочивают только пограничные случаи.
+    Итоговый score = векторный + буст; сортировка по нему, срез top_k.
+    """
     vector = await embedder.embed_query(query)
-    hits = await client.query_points(
+    # (await ...).points — см. комментарий в memory.recall: без скобок .points
+    # берётся из нес-awaited coroutine
+    hits = (await client.query_points(
         collection_name=KNOWLEDGE_COLLECTION,
         query=vector,
         query_filter=build_filter(ns, user),
-        limit=top_k,
+        limit=max(top_k * 4, 12),  # запас кандидатов для переупорядочивания
         with_payload=True,
-    ).points
+    )).points
+    ql = query.lower()
+    codes: set[str] = set()
+    for tok in re.findall(r"[a-zа-яё0-9][-a-zа-яё0-9]*", ql):
+        if re.fullmatch(r"[a-zа-яё]+[-_]?\d+", tok):
+            codes.add(tok.replace("_", "-"))
+    q_words = {w for w in re.findall(r"[а-яёa-z]{4,}", ql)}
     out = []
     for h in hits:
         p = h.payload or {}
-        if h.score < score_threshold:
+        text_l = f"{p.get('title', '')} {p.get('text', '')}".lower()
+        code_hit = any(c in text_l for c in codes)
+        if float(h.score) < score_threshold and not code_hit:
             continue
+        word_hits = sum(1 for w in q_words if w in text_l)
+        boost = (0.5 if code_hit else 0.0) + min(0.1 * word_hits, 0.2)
         out.append({
             "document_id": p.get("document_id"), "version": p.get("version"),
             "chunk_id": p.get("chunk_id"), "title": p.get("title"),
-            "text": p.get("text"), "score": round(float(h.score), 4),
-            "scope": p.get("scope"), "flagged": bool(p.get("flagged")),
+            "text": p.get("text"), "score": round(float(h.score) + boost, 4),
+            "scope": p.get("scope"), "tenant_id": p.get("tenant_id"),
+            "flagged": bool(p.get("flagged")),
         })
-    return {"query": query, "results": out}
+    out.sort(key=lambda r: r["score"], reverse=True)
+    return {"query": query, "results": out[:top_k]}

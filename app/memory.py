@@ -124,10 +124,13 @@ async def recall(pool: asyncpg.Pool, client: AsyncQdrantClient, embedder,
     ]
     must_not = None if stale_fault else [
         qm.FieldCondition(key="deleted", match=qm.MatchValue(value=True))]
-    hits = await client.query_points(
+    # ВАЖНО: (await ...).points — атрибут .points берётся УЖЕ после await; без скобок
+    # Python парсит await client.query_points(...).points как await (...), но .points
+    # достаётся из нес-awaited coroutine → AttributeError: 'coroutine' object has no attribute 'points'
+    hits = (await client.query_points(
         collection_name=rag.MEMORY_COLLECTION, query=vector,
         query_filter=qm.Filter(must=must, must_not=must_not),
-        limit=k, with_payload=True).points
+        limit=k, with_payload=True)).points
     verified: list[dict] = []
     async with pool.acquire() as conn:
         for h in hits:

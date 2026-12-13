@@ -5,6 +5,8 @@
 - happy_search       — tool_call search_knowledge -> после результата ответ с источником
 - propose_confirm    — tool_call propose_ticket -> после системного подтверждения
                        create_ticket -> финальный текст
+- confirm_text_only  — как propose_confirm, но после подтверждения модель отвечает
+                       текстом без create_ticket (проверка guard-rail подтверждения)
 - loop_tools         — бесконечные идентичные tool_call (проверка лимитов)
 - rate_limit_once    — первые 2 запроса 429, затем happy_account (проверка повторов)
 - always_429 / always_500 — постоянные ошибки
@@ -51,11 +53,20 @@ def scenario(request: Request) -> str:
         "scenario") or __import__("os").environ.get("MOCK_SCENARIO", "happy_account")
 
 
-def last_system_text(messages: list[dict]) -> str:
+def confirm_note_in_history(messages: list[dict]) -> str:
+    """Системная заметка подтверждения в истории (роль system или user: заметка
+    сохраняется как реплика пользователя — шаблон Qwen не допускает system
+    после user/assistant/tool)."""
     for m in reversed(messages):
-        if m.get("role") == "system" and "подтвердил предложение" in (m.get("content") or ""):
+        if m.get("role") in ("system", "user") and "подтвердил предложение" in (m.get("content") or ""):
             return m["content"]
     return ""
+
+
+def is_confirm_turn(messages: list[dict]) -> bool:
+    """Запрос — продолжение после подтверждения: ПОСЛЕДНЕЕ сообщение истории и
+    есть заметка подтверждения (после него нет результата инструмента)."""
+    return bool(messages) and bool(confirm_note_in_history(messages[-1:]))
 
 
 def extract_proposal_id(text: str) -> str:
@@ -90,7 +101,6 @@ async def completions(request: Request):
         return StreamingResponse(hang(), media_type="text/event-stream")
 
     has_tool_result = any(m.get("role") == "tool" for m in messages)
-    system_note = last_system_text(messages)
     ticket_created = any('"ticket_id"' in (m.get("content") or "")
                          for m in messages if m.get("role") == "tool")
 
@@ -104,11 +114,15 @@ async def completions(request: Request):
         deltas = tool_call_chunks(0, "create_ticket", json.dumps({"proposal_id": "нет"}))
         finish = "tool_calls"
     elif scen == "propose_confirm":
+        # Фазы различаются по ПОСЛЕДНЕМУ сообщению: заметка подтверждения ->
+        # create_ticket; новое сообщение пользователя -> новое предложение.
+        # Иначе старая заметка подтверждения в истории уводит новое сообщение
+        # пользователя в create_ticket вместо propose_ticket.
         if ticket_created:
             deltas = [chunk({"content": "Обращение создано по подтверждению."})]
             finish = "stop"
-        elif system_note:
-            pid = extract_proposal_id(system_note)
+        elif is_confirm_turn(messages):
+            pid = extract_proposal_id(confirm_note_in_history(messages[-1:]))
             deltas = tool_call_chunks(0, "create_ticket", json.dumps({"proposal_id": pid}))
             finish = "tool_calls"
         elif has_tool_result and any(
@@ -120,6 +134,24 @@ async def completions(request: Request):
             deltas = tool_call_chunks(0, "propose_ticket", json.dumps({
                 "service_id": "upload", "subject": "Медленная загрузка",
                 "description": "Файл 800 МиБ не загружается; лимит проверен по документации."}))
+            finish = "tool_calls"
+    elif scen == "confirm_text_only":
+        # после подтверждения модель «отчитывается» текстом БЕЗ create_ticket
+        # (и после повторной подсказки тоже): агент обязан дойти до запасного
+        # сценария и создать обращение, не выдав ложный текст пользователю
+        if ticket_created:
+            deltas = [chunk({"content": "Обращение создано по подтверждению."})]
+            finish = "stop"
+        elif is_confirm_turn(messages):
+            deltas = [chunk({"content": "Обращение создано."})]
+            finish = "stop"
+        elif has_tool_result:
+            deltas = [chunk({"content": "Предложение показано. Подтвердите кнопкой."})]
+            finish = "stop"
+        else:
+            deltas = tool_call_chunks(0, "propose_ticket", json.dumps({
+                "service_id": "upload", "subject": "Медленная загрузка",
+                "description": "Файл 800 МиБ не загружается."}))
             finish = "tool_calls"
     elif scen == "happy_search":
         if has_tool_result:
@@ -145,8 +177,8 @@ async def completions(request: Request):
         if ticket_created:
             deltas = [chunk({"content": "Обращение создано по подтверждению."})]
             finish = "stop"
-        elif system_note:
-            pid = extract_proposal_id(system_note)
+        elif is_confirm_turn(messages):
+            pid = extract_proposal_id(confirm_note_in_history(messages[-1:]))
             deltas = tool_call_chunks(0, "create_ticket", json.dumps({"proposal_id": pid}))
             finish = "tool_calls"
         elif has_tool_result:

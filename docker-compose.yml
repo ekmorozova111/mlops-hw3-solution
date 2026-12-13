@@ -11,6 +11,15 @@ x-langfuse-common: &langfuse-common
     NEXTAUTH_URL: http://localhost:3000
     TELEMETRY_ENABLED: "false"
     CLICKHOUSE_URL: http://clickhouse:8123
+    # миграции схемы Langfuse идут через нативный протокол ClickHouse (порт 9000, DSN
+    # clickhouse://…): без CLICKHOUSE_MIGRATION_URL web/worker падали на старте
+    # («CLICKHOUSE_MIGRATION_URL is not configured») и перезапускались в цикле
+    CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:${CLICKHOUSE_PASSWORD:-clickhouse-CHANGE-ME}@clickhouse:9000/langfuse
+    # одиночный узел ClickHouse (как в штатном docker-compose Langfuse): кластер
+    # выключен — иначе миграции создают ReplicatedMergeTree ON CLUSTER и требуют
+    # ZooKeeper; имя `default` — единственный кластер штатного образа clickhouse
+    CLICKHOUSE_CLUSTER_ENABLED: "false"
+    CLICKHOUSE_CLUSTER_NAME: default
     CLICKHOUSE_USER: clickhouse
     CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse-CHANGE-ME}
     CLICKHOUSE_DB: langfuse
@@ -56,7 +65,9 @@ services:
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:6333/readyz || exit 1"]
+      # В образе qdrant нет wget/curl (проверено: финальный слой ставит только
+      # ca-certificates tzdata libunwind8), поэтому проверяем TCP-порт через bash /dev/tcp.
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 20

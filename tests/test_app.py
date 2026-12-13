@@ -213,6 +213,33 @@ def test_confirmation_flow_and_supersede(client):
     assert len(alice_new) == 1
 
 
+def test_confirmation_guardrail_creates_ticket_without_model_call(client):
+    """После подтверждения модель дважды отвечает текстом без create_ticket:
+    ложный текст не выдаётся пользователю, обращение создаёт запасной сценарий."""
+    import httpx
+
+    ns = fresh_ns()
+    d = make_dialog(client, ns, "alice")
+    ev = send_message(client, ns, "alice", d, "Создай обращение, не работает поиск",
+                      "confirm_text_only")
+    pid = [e["data"]["proposal_id"] for e in ev if e["event"] == "proposal"][-1]
+    r = client.post(f"/dialogs/{d}/proposals/{pid}/confirm", json={"idempotency_key": "g1"},
+                    headers=auth_ns_hdr("alice", ns) | {"X-Mock-Scenario": "confirm_text_only"})
+    assert r.status_code == 200
+    events = sse_events(r.text)
+    deltas = "".join(e["data"].get("text", "") for e in events if e["event"] == "delta")
+    assert "Обращение создано." not in deltas  # отчет без результата инструмента не выдан
+    created = [e for e in events if e["event"] == "tool_result"
+               and e["data"].get("tool") == "create_ticket" and e["data"].get("ok")]
+    assert created and created[0]["data"]["ticket_id"].startswith("T")
+    done = [e for e in events if e["event"] == "done"][-1]["data"]
+    assert done["state"] == "done" and done["tool_calls"] == 1
+    tickets = httpx.get(f"{appmod.settings.domain_url}/admin/tickets/{ns}").json()["tickets"]
+    alice_new = [t for t in tickets if t["user_id"] == "alice"
+                 and t["ticket_id"] not in {"T100"}]
+    assert len(alice_new) == 1
+
+
 async def test_cancel_produces_no_complete_history(aclient):
     """Отмена: незавершённая реплика не попадает в историю модели."""
     ns = fresh_ns()

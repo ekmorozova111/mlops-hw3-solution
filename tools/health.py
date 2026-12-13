@@ -8,7 +8,7 @@ import sys
 
 import httpx
 
-from common import APP_URL, DOMAIN_URL, LLM_API_KEY, LLM_BASE_URL
+from common import APP_URL, DOMAIN_URL, LLM_API_KEY, LLM_BASE_URL, llm_probe
 
 
 async def main() -> int:
@@ -41,10 +41,17 @@ async def main() -> int:
             r = await client.get(LLM_BASE_URL + "/models", headers=headers)
             r.raise_for_status()
             models = [m.get("id") for m in r.json().get("data", [])]
-            print(f"llm: OK ({LLM_BASE_URL}) models={models[:3]}")
+            print(f"llm/models: OK ({LLM_BASE_URL}) models={models[:3]}")
         except Exception as exc:
             llm_ok = False
-            print(f"llm: НЕДОСТУПНО ({exc}) — это отдельная проверка, стек может быть здоров")
+            print(f"llm/models: НЕДОСТУПНО ({exc}) — это отдельная проверка, стек может быть здоров")
+
+    # генерация проверяется отдельно: /models может отвечать даже когда каждый
+    # /chat/completions падает (сбой GPU, незагруженная модель) — это не то же
+    # самое, что «LLM готов к работе»
+    gen_ok, gen_msg = await llm_probe()
+    print(f"llm/generate: {'OK — ' + gen_msg if gen_ok else 'НЕ ОТВЕЧАЕТ: ' + gen_msg}")
+    llm_ok = llm_ok and gen_ok
 
     if not core_ok:
         return 1

@@ -28,11 +28,16 @@ TOOL_SCHEMAS: list[dict] = [
         }, "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "get_account",
-        "description": "Тариф и параметры СВОЕЙ организации пользователя (из HTTP API).",
+        "description": "Тариф, регион и параметры СВОЕЙ организации пользователя (из HTTP API). "
+                       "Вызывай при любом вопросе про «нашу организацию»: тариф, регион, лимиты "
+                       "организации, доступность функций тарифа (например SAML SSO), даже если "
+                       "пользователь сам называет тариф.",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
         "name": "get_service_status",
-        "description": "Текущее состояние сервиса NimbusDesk в регионе организации.",
+        "description": "Текущее состояние сервиса NimbusDesk в регионе организации. "
+                       "service_id: auth — вход и авторизация, upload — загрузка файлов, "
+                       "search — поиск.",
         "parameters": {"type": "object", "properties": {
             "service_id": {"type": "string", "enum": ["upload", "auth", "search"]},
         }, "required": ["service_id"]}}},
@@ -53,7 +58,9 @@ TOOL_SCHEMAS: list[dict] = [
     {"type": "function", "function": {
         "name": "propose_ticket",
         "description": "Подготовить проект обращения и показать пользователю на подтверждение. "
-                       "Само обращение НЕ создаётся до подтверждения.",
+                       "Вызывай сразу, когда пользователь просит подготовить обращение, передать "
+                       "проблему в поддержку или изменить текст обращения. Само обращение НЕ "
+                       "создаётся до подтверждения кнопкой.",
         "parameters": {"type": "object", "properties": {
             "service_id": {"type": "string", "enum": ["upload", "auth", "search"]},
             "subject": {"type": "string", "description": "Короткая тема обращения"},
@@ -123,11 +130,13 @@ class ToolRuntime:
     """
 
     def __init__(self, ns: str, user, dialog_id: str, request_id: str, pool,
-                 qdrant, embedder, cfg, trace, sem, cancel_event) -> None:
+                 qdrant, embedder, cfg, trace, sem, cancel_event,
+                 mock_scenario: str | None = None) -> None:
         self.ns, self.user, self.dialog_id = ns, user, dialog_id
         self.request_id, self.pool = request_id, pool
         self.qdrant, self.embedder, self.cfg = qdrant, embedder, cfg
         self.trace, self.sem, self.cancel_event = trace, sem, cancel_event
+        self.mock_scenario = mock_scenario  # для имитатора LLM (reformulate и др.)
         self.seq = 0
         self.executed: list[dict] = []          # журнал для проверки required_tools
         self.docs_retrieved: set[str] = set()   # какие документы дошли до инструмента поиска

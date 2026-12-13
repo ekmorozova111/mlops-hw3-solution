@@ -6,7 +6,10 @@ model:
   name: qwen-agentworld-35b-a3b          # alias llama-server; адрес берётся из LLM_BASE_URL
   temperature: 0.2
   top_p: 0.9
-  system_prompt: v1                       # версия подсказки (см. app/prompts.py)
+  system_prompt: v3                       # версия подсказки (см. app/prompts.py)
+  disable_thinking: true                  # reasoning-модель без скрытых размышлений (llama-server:
+                                          # chat_template_kwargs.enable_thinking=false); иначе
+                                          # размышления съедают budget.max_output_tokens
 
 retrieval:
   top_k: 6
@@ -34,12 +37,12 @@ timeouts:
   tool_seconds: 10
 
 retries:
-  max_attempts: 3                         # LLM: 429/5xx/таймаут
+  max_attempts: 4                         # LLM: 429/5xx/таймаут (запас на короткие недоступности провайдера)
   backoff_seconds: 2
 
 judge:
   use: true                               # LLM-судья для смысловых фактов (затраты учитываются отдельно)
-  max_tokens: 200
+  max_tokens: 768                         # запас на размышления модели до JSON (200 обрезали ответ судьи)
   temperature: 0.0
 
 release:

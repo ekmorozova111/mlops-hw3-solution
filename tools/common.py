@@ -33,6 +33,101 @@ LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://127.0.0.1:8080/v1").replac
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 LLM_MODEL = os.environ.get("LLM_MODEL", "qwen-agentworld-35b-a3b")
 
+# Reasoning-модель отдаёт скрытые размышления в delta.reasoning_content: это не ответ,
+# но они расходуют max_tokens (проба/судья получали пустой вывод). llama-server
+# отключает их флагом шаблона chat_template_kwargs.enable_thinking=false (как
+# app/llm.py: config model.disable_thinking); иные провайдеры убирают поле после HTTP 400.
+LLM_ENABLE_THINKING = os.environ.get("LLM_ENABLE_THINKING", "0").lower() in (
+    "1", "true", "yes", "on")
+_THINK_BIAS: dict = {"ts": 0.0, "payload": {}}
+
+
+def llm_template_kwargs() -> dict:
+    return {} if LLM_ENABLE_THINKING else {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def llm_headers() -> dict:
+    return {"Authorization": f"Bearer {LLM_API_KEY}"} if LLM_API_KEY else {}
+
+
+def llm_think_bias() -> dict:
+    """logit_bias против токена <think> (llama-server: POST /tokenize).
+
+    С enable_thinking=false модель всё же может начать ответ с текстового
+    <think> и потратить весь max_tokens на «размышления» (как в app/llm.py).
+    Идентификатор токена кэшируется; без расширения запрет не применяется."""
+    global _THINK_BIAS
+    if _THINK_BIAS["ts"] and time.time() - _THINK_BIAS["ts"] < 600:
+        return _THINK_BIAS["payload"]
+    payload: dict = {}
+    base = LLM_BASE_URL.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    try:
+        r = httpx.post(base + "/tokenize", json={"content": "<think>"},
+                       headers=llm_headers(), timeout=5.0)
+        tokens: list = []
+        if r.status_code == 200:
+            tokens = r.json().get("tokens") or []
+        if len(tokens) == 1:
+            payload = {"logit_bias": {str(tokens[0]): -100}}
+    except Exception as exc:
+        print(f"предупреждение: logit_bias против <think> недоступен: {exc}")
+    _THINK_BIAS = {"ts": time.time(), "payload": payload}
+    return payload
+
+
+async def llm_chat(payload: dict, timeout_s: float = 120.0) -> httpx.Response:
+    """POST /chat/completions (без стрима) с флагом шаблона диалога. Провайдер,
+    не знающий необязательные расширения (chat_template_kwargs, logit_bias,
+    response_format), отвечает 400 — тогда повтор без отклонённого поля."""
+    payload = {**payload, **llm_template_kwargs()}
+    if "chat_template_kwargs" in payload:
+        payload.update(llm_think_bias())
+    async with httpx.AsyncClient(timeout=timeout_s) as client:
+        r = await client.post(LLM_BASE_URL + "/chat/completions", json=payload,
+                              headers=llm_headers())
+        for ext in ("chat_template_kwargs", "logit_bias", "response_format"):
+            if r.status_code == 400 and ext in payload:
+                payload.pop(ext)
+                r = await client.post(LLM_BASE_URL + "/chat/completions", json=payload,
+                                      headers=llm_headers())
+    return r
+
+
+async def llm_probe(timeout_s: float = 45.0) -> tuple[bool, str]:
+    """Проверка РЕАЛЬНОЙ генерации LLM (а не только /models).
+
+    llama-server может отвечать на /models и /health, но падать на каждом
+    /chat/completions (GPU-сбой, незавершённая загрузка модели, повреждённый
+    кэш) — тогда eval превращается в 48 таймаутов. Мини-запрос на 8 токенов
+    отличает «порт открыт» от «модель генерирует» за секунды."""
+    payload = {
+        "model": LLM_MODEL,
+        "messages": [{"role": "user", "content": "Ответь одним словом: пинг"}],
+        "max_tokens": 8,
+        "temperature": 0.0,
+        "stream": False,
+    }
+    try:
+        r = await llm_chat(payload, timeout_s=timeout_s)
+        if r.status_code >= 400:
+            body = r.text[:200].replace("\n", " ")
+            return False, f"HTTP {r.status_code} от {LLM_BASE_URL}/chat/completions: {body}"
+        data = r.json()
+        content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+        usage = data.get("usage") or {}
+        if not content.strip():
+            return False, (f"HTTP 200, но вывод пуст (токены: "
+                           f"{usage.get('prompt_tokens', '?')}/{usage.get('completion_tokens', '?')}) "
+                           f"— модель не выдаёт ответ")
+        return True, (f"генерация работает: {content.strip()[:60]!r} "
+                      f"(токены: {usage.get('prompt_tokens', '?')}/"
+                      f"{usage.get('completion_tokens', '?')})")
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
 TOKENS = {uid: os.environ.get(f"TOKEN_{uid.upper()}", "")
           for uid in ("alice", "anton", "olga", "boris")}
 

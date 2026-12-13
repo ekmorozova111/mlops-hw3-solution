@@ -9,7 +9,8 @@ model:
   name: qwen-agentworld-35b-a3b
   temperature: 0.2
   top_p: 0.9
-  system_prompt: v1
+  system_prompt: v3                       # идентично baseline (изменение перечислено в отчёте)
+  disable_thinking: true                  # идентично baseline
 
 retrieval:
   top_k: 6
@@ -37,12 +38,12 @@ timeouts:
   tool_seconds: 10
 
 retries:
-  max_attempts: 3
+  max_attempts: 4                         # идентично baseline
   backoff_seconds: 2
 
 judge:
   use: true
-  max_tokens: 200
+  max_tokens: 768                         # идентично baseline
   temperature: 0.0
 
 release:

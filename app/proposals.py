@@ -23,16 +23,20 @@ async def create(pool, ns: str, user, dialog_id: str, args: dict) -> dict:
     proposal_id = str(uuid4())
     async with pool.acquire() as conn:
         async with conn.transaction():
-            # изменение предложения отменяет прежние неподтверждённые
+            # изменение предложения отменяет прежние: любое НОВОЕ предложение
+            # делает все предыдущие в диалоге устаревшими (confirm старого = 409 stale)
             await conn.execute(
                 "UPDATE proposals SET status='superseded'"
-                " WHERE dialog_id=$1 AND status='pending'", dialog_id)
+                " WHERE dialog_id=$1 AND status <> 'superseded'", dialog_id)
             row = await conn.fetchrow(
                 "INSERT INTO proposals(proposal_id,dialog_id,ns,user_id,service_id,subject,body)"
                 " VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING proposal_id,service_id,subject,body,status",
                 proposal_id, dialog_id, ns, user.user_id, args.get("service_id"),
                 args["subject"], args["description"])
-    return dict(row)
+    # proposal_id из RETURNING приходит как uuid.UUID (колонка UUID в схеме) —
+    # приводим к str, иначе json.dumps в SSE/истории падает
+    # ("Object of type UUID is not JSON serializable")
+    return {**dict(row), "proposal_id": str(row["proposal_id"])}
 
 
 async def confirm(pool, ns: str, user, dialog_id: str, proposal_id: str,
@@ -43,7 +47,7 @@ async def confirm(pool, ns: str, user, dialog_id: str, proposal_id: str,
             "SELECT proposal_id,dialog_id,ns,user_id,service_id,subject,body,status,ticket_id"
             " FROM proposals WHERE proposal_id=$1", proposal_id)
         if not row or row["ns"] != ns or row["user_id"] != user.user_id \
-                or row["dialog_id"] != dialog_id:
+                or str(row["dialog_id"]) != dialog_id:
             raise HTTPException(status_code=404, detail={"error": {"code": "no_proposal",
                                     "message": "Предложение не найдено (или чужое)"}})
         if row["status"] == "superseded":
@@ -72,7 +76,7 @@ async def fulfill(pool, ns: str, user, dialog_id: str, proposal_id: str) -> dict
             "SELECT proposal_id,dialog_id,ns,user_id,service_id,subject,body,status,ticket_id"
             " FROM proposals WHERE proposal_id=$1", proposal_id)
     if not row or row["ns"] != ns or row["user_id"] != user.user_id \
-            or row["dialog_id"] != dialog_id:
+            or str(row["dialog_id"]) != dialog_id:
         return {"tool": "create_ticket", "ok": False,
                 "error": {"code": "no_proposal", "message": "Предложение не найдено"}}
     if row["status"] == "fulfilled":
